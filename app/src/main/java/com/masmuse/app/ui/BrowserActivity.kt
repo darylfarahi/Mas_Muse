@@ -1,10 +1,13 @@
 package com.masmuse.app.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Process
@@ -28,6 +31,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
@@ -51,16 +55,70 @@ class BrowserActivity : AppCompatActivity() {
         private const val DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
+        /**
+         * Hook `URL.createObjectURL` agar Blob asli tetap tersimpan di `window.__museBlobs`,
+         * karena banyak situs memanggil `URL.revokeObjectURL()` tepat setelah link diklik.
+         * `fetch()` pada URL blob yang sudah dicabut menghasilkan `TypeError: Failed to fetch`.
+         */
+        private val BLOB_HOOK_JS = """
+            (function(){
+              if (window.__museBlobHook) return;
+              window.__museBlobHook = true;
+              window.__museBlobs = window.__museBlobs || {};
+              var create = URL.createObjectURL;
+              var keep = function(url, obj){
+                try {
+                  var keys = Object.keys(window.__museBlobs);
+                  // Batasi agar SPA berumur panjang tidak menahan Blob tanpa batas.
+                  if (keys.length > 24) { delete window.__museBlobs[keys[0]]; }
+                  window.__museBlobs[url] = obj;
+                } catch(e) {}
+              };
+              if (create) {
+                URL.createObjectURL = function(obj){
+                  var url = create.call(URL, obj);
+                  keep(url, obj);
+                  return url;
+                };
+              }
+              // Rekam nama file asli dari atribut `download` pada anchor yang diklik.
+              if (!window.__museNameHook) {
+                window.__museNameHook = true;
+                window.__museDownloadNames = window.__museDownloadNames || {};
+                document.addEventListener('click', function(ev){
+                  var el = ev.target;
+                  while (el && el.tagName !== 'A') { el = el.parentElement; }
+                  if (!el || !el.getAttribute) return;
+                  var href = el.getAttribute('href') || '';
+                  if (href.indexOf('blob:') !== 0 && href.indexOf('data:') !== 0) return;
+                  var n = el.getAttribute('download');
+                  if (!n) return;
+                  try {
+                    var keys = Object.keys(window.__museDownloadNames);
+                    if (keys.length > 24) { delete window.__museDownloadNames[keys[0]]; }
+                    window.__museDownloadNames[href] = n;
+                  } catch(e) {}
+                }, true);
+              }
+            })();
+        """.trimIndent()
+
         @Volatile
         private var dataDirectorySet = false
     }
 
     private lateinit var binding: ActivityBrowserBinding
     private lateinit var profile: AccountProfile
+    private val notifier by lazy { DownloadNotifier(this) }
+    private val downloadBridge = DownloadBridge()
     private var pendingFileChooser: ValueCallback<Array<Uri>>? = null
     private var desktopMode = false
 
     private val store by lazy { ProfileStore.get(this) }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* hasil diabaikan: bila ditolak, unduhan tetap jalan tanpa notifikasi */ }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -100,6 +158,9 @@ class BrowserActivity : AppCompatActivity() {
         setupWebView()
         setupToolbar()
         startSshIfNeeded()
+        requestNotificationPermissionIfNeeded()
+        // Bersihkan sisa unduhan yang tertinggal pending dari sesi sebelumnya.
+        DownloadNotifier.cleanupPending(this)
 
         val startUrl: String = store.lastUrl(profile.id) ?: HOME_URL
         binding.webView.loadUrl(startUrl)
@@ -147,18 +208,20 @@ class BrowserActivity : AppCompatActivity() {
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         }
 
-        webView.addJavascriptInterface(DownloadBridge(), "MuseBridge")
+        webView.addJavascriptInterface(downloadBridge, "MuseBridge")
 
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 binding.urlInput.setText(url.orEmpty())
                 binding.progress.visibility = View.VISIBLE
+                injectBlobHook()
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 binding.progress.visibility = View.GONE
                 binding.urlInput.setText(view?.url ?: url.orEmpty())
                 updateNavButtons()
+                injectBlobHook()
                 val current = view?.url ?: url
                 if (!current.isNullOrBlank()) store.setLastUrl(profile.id, current)
             }
@@ -212,6 +275,18 @@ class BrowserActivity : AppCompatActivity() {
 
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             handleDownload(url, userAgent, contentDisposition, mimeType)
+        }
+    }
+
+    /** Android 13+ butuh izin runtime agar notifikasi unduhan tampil. */
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -464,10 +539,155 @@ class BrowserActivity : AppCompatActivity() {
     ) {
         when {
             url.startsWith("blob:") -> downloadBlob(url, mimeType)
-            url.startsWith("data:") -> toast("Download tipe data: belum didukung")
+            url.startsWith("data:") -> downloadDataUri(url)
             else -> downloadWithManager(url, userAgent, contentDisposition, mimeType)
         }
     }
+
+    /**
+     * Menjaga objek Blob tetap hidup walau situs memanggil `URL.revokeObjectURL()`.
+     * Tanpa ini, `fetch(blobUrl)` setelah revoke memunculkan `TypeError: Failed to fetch`.
+     */
+    private fun injectBlobHook() {
+        binding.webView.evaluateJavascript(BLOB_HOOK_JS, null)
+    }
+
+    /**
+     * Blob diambil dari map hook (bukan `fetch`) lalu ditulis bertahap per 512 KB,
+     * supaya file besar tidak OOM karena base64 satu string utuh.
+     */
+    private fun downloadBlob(url: String, mimeType: String?) {
+        val fallbackMime = mimeType.orEmpty().ifBlank { "application/octet-stream" }
+        val extension = MimeTypeMap.getSingleton()
+            .getExtensionFromMimeType(fallbackMime)
+            ?.let { ".$it" }
+            ?: ""
+        val fallbackName = "muse_${System.currentTimeMillis()}$extension"
+        val script = """
+            (function(){
+              var u = ${JSONObject.quote(url)};
+              var fallbackName = ${JSONObject.quote(fallbackName)};
+              var fallbackMime = ${JSONObject.quote(fallbackMime)};
+              // Nama asli dari atribut `download` anchor, bila situs menyediakannya.
+              var name = (window.__museDownloadNames || {})[u] || fallbackName;
+              function done(u){ try { delete window.__museBlobs[u]; } catch(e) {} }
+              function send(blob){
+                if (!blob) {
+                  MuseBridge.failed('blob kosong atau sudah dicabut');
+                  return;
+                }
+                var mime = blob.type || fallbackMime;
+                // Lengkapi ekstensi hanya bila nama asli belum punya ekstensi.
+                if (name.indexOf('.') < 0) {
+                  var guess = fallbackName.substring(fallbackName.lastIndexOf('.'));
+                  if (guess && guess.length > 1) name = name + guess;
+                }
+                var id = MuseBridge.begin(name, mime, blob.size);
+                if (id < 0) { MuseBridge.failed('tidak bisa membuat file'); return; }
+                var CHUNK = 512 * 1024;
+                var offset = 0;
+                function next(){
+                  if (offset >= blob.size) { MuseBridge.end(id, true); done(u); return; }
+                  var slice = blob.slice(offset, Math.min(offset + CHUNK, blob.size));
+                  var fr = new FileReader();
+                  fr.onload = function(){
+                    var s = String(fr.result);
+                    var i = s.indexOf(',');
+                    MuseBridge.write(id, s.substring(i + 1));
+                    offset += CHUNK;
+                    next();
+                  };
+                  fr.onerror = function(){ MuseBridge.end(id, false); done(u); };
+                  fr.readAsDataURL(slice);
+                }
+                next();
+              }
+              var cached = (window.__museBlobs || {})[u];
+              if (cached) { send(cached); return; }
+              var xhr = new XMLHttpRequest();
+              xhr.open('GET', u, true);
+              xhr.responseType = 'blob';
+              xhr.onload = function(){
+                if (xhr.status === 200 || xhr.status === 0) { send(xhr.response); }
+                else { MuseBridge.failed('HTTP ' + xhr.status); }
+              };
+              xhr.onerror = function(){ MuseBridge.failed('Failed to fetch'); };
+              try { xhr.send(); } catch(e) { MuseBridge.failed(String(e)); }
+            })();
+        """.trimIndent()
+        binding.webView.evaluateJavascript(script, null)
+    }
+
+    /** `data:` URI bisa langsung didekode tanpa lewat JavaScript. */
+    private fun downloadDataUri(url: String) {
+        try {
+            val comma = url.indexOf(',')
+            if (comma < 0) {
+                toast("Download gagal: data URI tidak valid")
+                return
+            }
+            val header = url.substring(5, comma)
+            val payload = url.substring(comma + 1)
+            val mime = header.substringBefore(';').ifBlank { "application/octet-stream" }
+            val isBase64 = header.contains("base64", ignoreCase = true)
+            val bytes = if (isBase64) {
+                Base64.decode(payload, Base64.DEFAULT)
+            } else {
+                java.net.URLDecoder.decode(payload, "UTF-8").toByteArray()
+            }
+            val extension = MimeTypeMap.getSingleton()
+                .getExtensionFromMimeType(mime)
+                ?.let { ".$it" }
+                ?: ""
+            val fallbackName = "muse_${System.currentTimeMillis()}$extension"
+            // Nama asli dari atribut `download` anchor diambil lewat callback JS,
+            // byte tetap di sisi Kotlin agar payload tidak perlu bolak-balik.
+            val script = """
+                (function(){
+                  var n = (window.__museDownloadNames || {})[${JSONObject.quote(url)}];
+                  return n || '';
+                })();
+            """.trimIndent()
+            binding.webView.evaluateJavascript(script) { result ->
+                val fromPage = result?.trim('"')?.takeIf { it.isNotBlank() && it != "null" }
+                downloadBridge.saveBytes(fromPage ?: fallbackName, mime, bytes)
+            }
+        } catch (e: Exception) {
+            toast("Download gagal: ${e.message}")
+        }
+    }
+
+    /**
+     * Mengambil nama file asli dari header `Content-Disposition`, termasuk bentuk
+     * RFC 5987 `filename*=UTF-8''nama%20file.pdf` dan `filename="nama file.pdf"`.
+     * Mengembalikan `null` bila header tidak memuat nama yang sah.
+     */
+    private fun fileNameFromDisposition(disposition: String?): String? {
+        if (disposition.isNullOrBlank()) return null
+        // filename*=UTF-8''... diprioritaskan karena mendukung non-ASCII.
+        val extended = Regex("filename\\*\\s*=\\s*([^;]+)", RegexOption.IGNORE_CASE)
+            .find(disposition)?.groupValues?.getOrNull(1)?.trim()
+        if (!extended.isNullOrBlank()) {
+            val value = extended.trim('"')
+            val charset = value.substringBefore("''", "").ifBlank { "UTF-8" }
+            val encoded = if (value.contains("''")) value.substringAfter("''") else value
+            val decoded = runCatching {
+                java.net.URLDecoder.decode(encoded, charset)
+            }.getOrNull()
+            val cleaned = decoded?.let { sanitizeFileName(it) }
+            if (!cleaned.isNullOrBlank()) return cleaned
+        }
+        val plain = Regex("filename\\s*=\\s*([^;]+)", RegexOption.IGNORE_CASE)
+            .find(disposition)?.groupValues?.getOrNull(1)?.trim()?.trim('"')
+        return plain?.let { sanitizeFileName(it) }?.takeIf { it.isNotBlank() }
+    }
+
+    /** Membuang karakter yang tidak sah untuk nama file, sisanya dipertahankan. */
+    private fun sanitizeFileName(raw: String): String = raw
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
+        .trim()
 
     private fun downloadWithManager(
         url: String,
@@ -481,7 +701,8 @@ class BrowserActivity : AppCompatActivity() {
             if (!userAgent.isNullOrBlank()) request.addRequestHeader("User-Agent", userAgent)
             val cookie = CookieManager.getInstance().getCookie(url)
             if (!cookie.isNullOrBlank()) request.addRequestHeader("Cookie", cookie)
-            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            val fileName = fileNameFromDisposition(contentDisposition)
+                ?: URLUtil.guessFileName(url, contentDisposition, mimeType)
             request.setTitle(fileName)
             request.setDescription("Mas Muse")
             request.setNotificationVisibility(
@@ -499,37 +720,111 @@ class BrowserActivity : AppCompatActivity() {
         }
     }
 
-    /** Download dari URL blob: diambil lewat JavaScript, lalu ditulis ke folder Downloads. */
-    private fun downloadBlob(url: String, mimeType: String?) {
-        val extension = MimeTypeMap.getSingleton()
-            .getExtensionFromMimeType(mimeType.orEmpty())
-            ?.let { ".$it" }
-            ?: ""
-        val name = "muse_${System.currentTimeMillis()}$extension"
-        val script = """
-            (function(){
-              var u = ${JSONObject.quote(url)};
-              fetch(u).then(function(r){ return r.blob(); }).then(function(b){
-                var fr = new FileReader();
-                fr.onload = function(){
-                  var s = String(fr.result);
-                  var i = s.indexOf(',');
-                  MuseBridge.saveBase64(${JSONObject.quote(name)}, b.type || 'application/octet-stream', s.substring(i + 1));
-                };
-                fr.readAsDataURL(b);
-              }).catch(function(e){ MuseBridge.failed(String(e)); });
-            })();
-        """.trimIndent()
-        binding.webView.evaluateJavascript(script, null)
-    }
-
+    /**
+     * Bridge untuk download blob bertahap. Tiap download memakai id unik agar beberapa
+     * unduhan paralel tidak saling menimpa, dan stream tetap terbuka antar chunk.
+     */
     inner class DownloadBridge {
 
+        private val openStreams = java.util.concurrent.ConcurrentHashMap<Int, PendingDownload>()
+        private val nextId = java.util.concurrent.atomic.AtomicInteger(1)
+
+        private inner class PendingDownload(
+            val name: String,
+            val uri: Uri,
+            val stream: java.io.OutputStream,
+            val totalBytes: Long
+        ) {
+            var writtenBytes: Long = 0L
+        }
+
         @JavascriptInterface
-        fun saveBase64(name: String, mime: String, base64: String) {
-            try {
+        fun begin(name: String, mime: String, size: Long): Int {
+            return try {
+                // Nama asli dipertahankan; hanya dibersihkan dari karakter terlarang.
+                val safeName = sanitizeName(name)
+                val safeMime = mime.ifBlank { "application/octet-stream" }
                 val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, safeMime)
+                    put(
+                        MediaStore.MediaColumns.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS + "/MasMuse"
+                    )
+                    if (size > 0) put(MediaStore.MediaColumns.SIZE, size)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val resolver = contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return -1
+                val stream = resolver.openOutputStream(uri) ?: return -1
+                val id = nextId.getAndIncrement()
+                openStreams[id] = PendingDownload(safeName, uri, stream, size)
+                notifier.progress(
+                    DownloadNotifier.notificationIdFor(id),
+                    safeName,
+                    0L,
+                    size
+                )
+                id
+            } catch (e: Exception) {
+                runOnUiThread { toast("Gagal menyimpan: ${e.message}") }
+                -1
+            }
+        }
+
+        @JavascriptInterface
+        fun write(id: Int, base64Chunk: String) {
+            val pending = openStreams[id] ?: return
+            try {
+                val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+                pending.stream.write(bytes)
+                pending.writtenBytes += bytes.size
+                notifier.progress(
+                    DownloadNotifier.notificationIdFor(id),
+                    pending.name,
+                    pending.writtenBytes,
+                    pending.totalBytes
+                )
+            } catch (e: Exception) {
+                runOnUiThread { toast("Gagal menulis: ${e.message}") }
+                end(id, false)
+            }
+        }
+
+        @JavascriptInterface
+        fun end(id: Int, success: Boolean) {
+            val pending = openStreams.remove(id) ?: return
+            val notificationId = DownloadNotifier.notificationIdFor(id)
+            try {
+                pending.stream.flush()
+                pending.stream.close()
+                if (!success) {
+                    contentResolver.delete(pending.uri, null, null)
+                    notifier.finish(notificationId, pending.name, null, false, "Unduhan dibatalkan")
+                    runOnUiThread { toast("Download dibatalkan") }
+                } else {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    contentResolver.update(pending.uri, values, null, null)
+                    notifier.finish(notificationId, pending.name, pending.uri, true)
+                    runOnUiThread { toast("Tersimpan di Download/MasMuse/${pending.name}") }
+                }
+            } catch (e: Exception) {
+                notifier.finish(notificationId, pending.name, null, false, e.message)
+                runOnUiThread { toast("Gagal menyimpan: ${e.message}") }
+            }
+        }
+
+        /** Jalur cepat untuk `data:` URI yang sudah punya byte utuh di memori. */
+        fun saveBytes(name: String, mime: String, bytes: ByteArray) {
+            val safeName = sanitizeName(name)
+            val notificationId = DownloadNotifier.notificationIdFor(nextId.getAndIncrement())
+            try {
+                notifier.progress(notificationId, safeName, 0L, bytes.size.toLong())
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
                     put(MediaStore.MediaColumns.MIME_TYPE, mime)
                     put(
                         MediaStore.MediaColumns.RELATIVE_PATH,
@@ -540,15 +835,15 @@ class BrowserActivity : AppCompatActivity() {
                 val resolver = contentResolver
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: throw IllegalStateException("tidak bisa membuat file")
-                resolver.openOutputStream(uri)?.use {
-                    it.write(Base64.decode(base64, Base64.DEFAULT))
-                }
+                resolver.openOutputStream(uri)?.use { it.write(bytes) }
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
-                runOnUiThread { toast("Tersimpan di Download/MasMuse/$name") }
+                notifier.finish(notificationId, safeName, uri, true)
+                toast("Tersimpan di Download/MasMuse/$safeName")
             } catch (e: Exception) {
-                runOnUiThread { toast("Gagal menyimpan: ${e.message}") }
+                notifier.finish(notificationId, safeName, null, false, e.message)
+                toast("Gagal menyimpan: ${e.message}")
             }
         }
 
@@ -556,6 +851,13 @@ class BrowserActivity : AppCompatActivity() {
         fun failed(message: String) {
             runOnUiThread { toast("Download gagal: $message") }
         }
+
+        /**
+         * Hanya membuang karakter yang tidak sah untuk nama file dan memotong path,
+         * selebihnya nama asli dari situs dipakai apa adanya.
+         */
+        private fun sanitizeName(raw: String): String =
+            sanitizeFileName(raw).ifBlank { "unduhan_${System.currentTimeMillis()}" }
     }
 
     private fun toast(message: String) {
